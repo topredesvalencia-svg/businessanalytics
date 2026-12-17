@@ -295,6 +295,195 @@ def pct_tr_defecto(nombre):
     return 0
 
 
+# --------------------------------------------------------------------------------------
+# Ingresos: facturas emitidas (Excel/CSV o PDF)
+# --------------------------------------------------------------------------------------
+_NUMX = r"-?\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,2})|-?\d+(?:[.,]\d{1,2})?"
+_FECHA = r"\d{1,2}[/\-.]\d{1,2}[/\-.](?:20)?\d{2}"
+KW_TR = ["red ", "redes", "tiaki", "gato", "palomas", "balcon", "top redes", "mosquitera", "antipalomas", "terraza", "ventana"]
+KW_SOS = ["madera", "forjado", "viga", "xilofago", "termita", "carcoma", "estructura", "refuerzo", "consolidacion",
+          "resistografo", "inspeccion", "tratamiento", "sos madera", "rehabilitacion", "diagnostico"]
+
+
+def num_es(s):
+    """'1.234,56' / '1234.56' / '1 234,56' -> float"""
+    if s is None:
+        return float("nan")
+    if isinstance(s, (int, float)):
+        return float(s)
+    t = str(s).replace("€", "").replace("EUR", "").strip().replace("\u00a0", " ")
+    t = t.replace(" ", "")
+    if "," in t and "." in t:
+        t = t.replace(".", "").replace(",", ".") if t.rfind(",") > t.rfind(".") else t.replace(",", "")
+    elif "," in t:
+        t = t.replace(",", ".")
+    elif t.count(".") > 1:
+        t = t.replace(".", "")
+    try:
+        return float(t)
+    except ValueError:
+        return float("nan")
+
+
+def negocio_ingreso(texto):
+    t = norm(texto) + " "
+    tr = sum(k in t for k in KW_TR)
+    so = sum(k in t for k in KW_SOS)
+    if tr > so:
+        return NEG_TR
+    if so > tr:
+        return NEG_SOS
+    return None
+
+
+def _fecha_txt(s):
+    f = pd.to_datetime(s, errors="coerce", dayfirst=True)
+    return f if not pd.isna(f) else pd.NaT
+
+
+def _importe_tras(etiqueta_regex, txt):
+    """Último importe que aparece en la misma línea tras la etiqueta (p. ej. 'Base imponible ... 1.234,56')."""
+    for ln in txt.splitlines():
+        if re.search(etiqueta_regex, ln, re.I):
+            nums = re.findall(r"-?\d{1,3}(?:\.\d{3})*,\d{2}|-?\d+\.\d{2}\b|-?\d+,\d{2}", ln.split(re.search(etiqueta_regex, ln, re.I).group(0), 1)[-1])
+            if nums:
+                return num_es(nums[-1])
+    return float("nan")
+
+
+def _factura_desde_texto(txt, nombre):
+    """Extrae una factura individual del texto de un PDF."""
+    num = None
+    for pat in [r"N[º°o\.]*\s*(?:de\s+)?factura\s*[:#]?\s*([A-Z0-9][\w\-/\.]*)",
+                r"Factura\s*(?:n[º°o\.]*|num(?:ero)?\.?)\s*[:#]?\s*([A-Z0-9][\w\-/\.]*)",
+                r"FACTURA\s+([A-Z]{0,4}[\-/]?\d[\w\-/\.]*)"]:
+        m = re.search(pat, txt, re.I)
+        if m and re.search(r"\d", m.group(1)):
+            num = m.group(1).strip(".:")
+            break
+    fecha = pd.NaT
+    m = re.search(rf"Fecha(?:\s+(?:de\s+)?(?:factura|emisi[oó]n|expedici[oó]n))?\s*[:]?\s*({_FECHA})", txt, re.I)
+    if m:
+        fecha = _fecha_txt(m.group(1))
+    if pd.isna(fecha):
+        m = re.search(_FECHA, txt)
+        fecha = _fecha_txt(m.group(0)) if m else pd.NaT
+    cliente = ""
+    lineas = [l.strip() for l in txt.splitlines()]
+    for i, ln in enumerate(lineas):
+        m = re.match(r"(?:datos\s+(?:del\s+)?cliente|cliente|facturar\s+a|nombre|raz[oó]n\s+social)\s*[:]?\s*(.*)$", ln, re.I)
+        if m:
+            cliente = m.group(1).strip() or next((x for x in lineas[i + 1:i + 3] if x), "")
+            if cliente and not re.search(r"SOS\s*MADERA|B26945873", cliente, re.I):
+                break
+            cliente = ""
+    base = _importe_tras(r"base\s+imponible", txt)
+    total = _importe_tras(r"total\s+(?:factura|a\s+pagar|€|eur)|^\s*total\b", txt)
+    m = re.search(r"IVA\s*\(?\s*(\d{1,2})(?:[,.]\d+)?\s*%", txt, re.I)
+    iva_pct = float(m.group(1)) if m else float("nan")
+    cuota = _importe_tras(r"(?:cuota\s+)?I\.?V\.?A\.?(?:\s*\(?\d{1,2}\s*%\)?)?(?!\s*incl)", txt)
+    if pd.isna(base) and not pd.isna(total) and not pd.isna(iva_pct):
+        base = round(total / (1 + iva_pct / 100), 2)
+    if pd.isna(total) and not pd.isna(base):
+        total = base + (cuota if not pd.isna(cuota) else 0)
+    if pd.isna(cuota) or (not pd.isna(base) and not pd.isna(total) and abs(base + cuota - total) > 0.05):
+        cuota = total - base if not (pd.isna(total) or pd.isna(base)) else float("nan")
+    if pd.isna(total) or pd.isna(fecha):
+        return None
+    return {"fecha": fecha, "num": num or nombre, "cliente": cliente[:60], "concepto": "",
+            "base": base, "cuota": cuota, "total": total, "texto": txt[:3000], "archivo": nombre}
+
+
+def _registro_desde_texto(txt, nombre):
+    """Listado de facturas emitidas (libro registro): una línea por factura con fecha y 2-3 importes."""
+    filas = []
+    for ln in txt.splitlines():
+        if not re.search(_FECHA, ln):
+            continue
+        nums = re.findall(r"-?\d{1,3}(?:\.\d{3})*,\d{2}", ln)
+        if len(nums) < 2:
+            continue
+        fecha = _fecha_txt(re.search(_FECHA, ln).group(0))
+        resto = re.sub(_FECHA, " ", ln, count=1)
+        m_num = re.search(r"\b([A-Z]{0,4}[\-/]?\d{1,6}(?:[\-/]\d{1,6})?)\b", resto)
+        vals = [num_es(n) for n in nums]
+        if len(vals) >= 3:
+            base, cuota, total = vals[-3], vals[-2], vals[-1]
+            if abs(base + cuota - total) > 0.05:  # p. ej. base, %iva, cuota, total
+                base, cuota, total = vals[0], vals[-1] - vals[0], vals[-1]
+        else:
+            base, total = vals[0], vals[-1]
+            cuota = total - base
+        cliente = re.sub(r"-?\d{1,3}(?:\.\d{3})*,\d{2}", " ", resto)
+        if m_num:
+            cliente = cliente.replace(m_num.group(1), " ")
+        cliente = re.sub(r"\s+", " ", re.sub(r"\b\d+(?:[.,]\d+)?\s*%?", " ", cliente)).strip(" -|;")
+        filas.append({"fecha": fecha, "num": m_num.group(1) if m_num else "", "cliente": cliente[:60], "concepto": "",
+                      "base": base, "cuota": cuota, "total": total, "texto": ln, "archivo": nombre})
+    return filas
+
+
+@st.cache_data(show_spinner=False)
+def leer_ingresos_pdf(data: bytes, nombre: str):
+    import pdfplumber
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        textos = [p.extract_text() or "" for p in pdf.pages]
+    txt = "\n".join(textos)
+    if len(txt.strip()) < 30:
+        raise ValueError("el PDF no tiene texto (¿es un escaneo?). Súbelo en Excel o pide el PDF original.")
+    reg = _registro_desde_texto(txt, nombre)
+    if len(reg) >= 3:
+        return pd.DataFrame(reg), "listado"
+    # una factura por página o una por fichero
+    fs = [_factura_desde_texto(t, f"{nombre} (pág. {i + 1})") for i, t in enumerate(textos)] if len(textos) > 1 else []
+    fs = [f for f in fs if f]
+    if len(fs) <= 1:
+        f = _factura_desde_texto(txt, nombre)
+        fs = [f] if f else []
+    if not fs:
+        raise ValueError("no he encontrado fecha e importe total en el PDF.")
+    return pd.DataFrame(fs), "factura"
+
+
+KW_I_FECHA = ["fecha factura", "fecha emision", "fecha"]
+KW_I_NUM = ["n factura", "numero factura", "num factura", "factura", "numero", "n "]
+KW_I_CLI = ["cliente", "razon social", "nombre", "destinatario"]
+KW_I_CON = ["concepto", "descripcion", "detalle", "trabajo", "servicio"]
+KW_I_BASE = ["base imponible", "base", "importe sin iva", "neto", "subtotal"]
+KW_I_IVA = ["cuota iva", "importe iva", "cuota", "iva"]
+KW_I_TOT = ["total factura", "total", "importe total", "importe"]
+KW_I_NEG = ["negocio", "empresa", "linea", "serie", "division"]
+
+
+def leer_tabla_generica(data: bytes, nombre: str, claves):
+    """Lee Excel/CSV con cabecera en cualquier fila (la que más palabras clave tenga)."""
+    n = nombre.lower()
+    if n.endswith(".csv"):
+        t = data.decode("utf-8", errors="ignore")
+        sep = ";" if t.count(";") > t.count(",") else ","
+        raw = pd.read_csv(io.StringIO(t), sep=sep, header=None, dtype=str)
+    else:
+        raw = pd.read_excel(io.BytesIO(data), header=None)
+    mejor, fila = 0, 0
+    for i in range(min(len(raw), 30)):
+        txt = " | ".join(norm(x) for x in raw.iloc[i].tolist())
+        p = sum(1 for k in claves if k in txt)
+        if p > mejor:
+            mejor, fila = p, i
+    cab = [str(x).strip() if str(x).strip() not in ("", "nan", "None") else f"Columna {j + 1}"
+           for j, x in enumerate(raw.iloc[fila].tolist())]
+    vistos = {}
+    for j, c in enumerate(cab):
+        if c in vistos:
+            vistos[c] += 1
+            cab[j] = f"{c} ({vistos[c]})"
+        else:
+            vistos[c] = 0
+    df = raw.iloc[fila + 1:].copy()
+    df.columns = cab
+    return df.dropna(how="all").reset_index(drop=True)
+
+
 def adivinar(cols, kws):
     for k in kws:
         for c in cols:
@@ -341,20 +530,29 @@ entre los dos negocios.
    - Raúl, Jose, Yunelfri y Edwin: 100 % SOS Madera.
 3. **Elige los trimestres** y el **% de los gastos compartidos** que va a Top Redes en la
    barra lateral. Todos los gráficos y cifras se recalculan al momento.
-4. Revisa las pestañas: evolución mensual, categorías, proveedores, personal, documentos
-   con observaciones y el detalle con filtros y descarga.
+4. **Opcional: sube las facturas emitidas** para ver ingresos y rentabilidad.
+5. Revisa las pestañas: evolución mensual, rentabilidad, categorías, proveedores, personal,
+   documentos con observaciones y el detalle con filtros y descarga.
 
 Los importes de las facturas llevan **IVA incluido** (menos la retención de IRPF en el alquiler).
 El personal es **coste de empresa**: salario bruto + Seguridad Social a cargo de la empresa.
 
+#### Ingresos, rentabilidad y viabilidad
+
+- **Ingresos:** sube las **facturas emitidas** en la barra lateral: un Excel/CSV con el listado
+  (hay plantilla), los PDF de las facturas o el listado en PDF de la gestoría. Cada factura se
+  asigna a un negocio (por la columna Negocio o por palabras como «red» o «madera») y se puede
+  corregir a mano.
+- **Rentabilidad** (pestaña propia): ingresos − gastos − personal, **sin IVA**, por mes y por negocio.
+  Si faltan las nóminas de un mes, la app avisa porque el resultado saldría mejor de lo real.
+- **Punto de equilibrio:** cuánto hay que facturar al mes, y cuántos trabajos, para cubrir costes.
+- **Simulador de viabilidad:** precio, material, horas, kilómetros y otros gastos de un trabajo
+  para ver su margen antes de aceptarlo (objetivo: 30–40 %).
+
 #### Próximas mejoras
 
-- **Ingresos:** subir los trabajos realizados y facturados (instalaciones de Top Redes y
-  obras de SOS Madera), con su importe y su fecha.
-- **Rentabilidad:** cruzar ingresos con gastos y personal para sacar el margen por mes,
-  por negocio y por trabajo.
-- **Viabilidad de proyectos:** estimar si un proyecto o una zona nueva sale rentable
-  (material, desplazamientos, horas de personal y precio) antes de aceptarlo.
+- Vincular gastos concretos (material, desplazamientos) a cada trabajo para ver su margen real.
+- Comparar zonas o ciudades (Valencia, Madrid…) y el coste de cada viaje.
 """
 
 
@@ -371,6 +569,17 @@ with st.sidebar:
     st.download_button("Descargar plantilla de nóminas (CSV)", plantilla.to_csv(index=False, sep=";").encode("utf-8-sig"),
                        "plantilla_coste_nominas.csv", "text/csv",
                        help="Por si la gestoría no envía Excel: rellena una fila por trabajador y mes.")
+    f_ing = st.file_uploader("Ingresos: facturas emitidas (opcional, Excel o PDF)",
+                             type=["xlsx", "xls", "csv", "pdf"], key="ingresos", accept_multiple_files=True,
+                             help="Un Excel/CSV con el listado de facturas emitidas (fecha, nº, cliente, base, IVA, total), "
+                                  "o los PDF de las facturas (una por fichero o varias), o el listado en PDF de la gestoría.")
+    plantilla_i = pd.DataFrame({
+        "Fecha": ["15/10/2026", "20/10/2026"], "Nº factura": ["TR-2026-001", "SM-2026-001"],
+        "Cliente": ["Nombre cliente", "Comunidad de propietarios"], "Concepto": ["Instalación red gatos balcón", "Refuerzo forjado de madera"],
+        "Negocio": [NEG_TR, NEG_SOS], "Base imponible": [363.64, 2500.00], "IVA": [36.36, 250.00], "Total": [400.00, 2750.00]})
+    st.download_button("Descargar plantilla de ingresos (CSV)", plantilla_i.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                       "plantilla_facturas_emitidas.csv", "text/csv",
+                       help="Una fila por factura emitida. La columna Negocio es opcional: si falta, se deduce del concepto.")
 
 if not f_gastos:
     st.info("Sube el **Excel de gastos** en la barra lateral para ver el dashboard. "
@@ -486,6 +695,124 @@ if f_nom:
             if len(fuera):
                 st.caption(f"{len(fuera)} filas de nóminas quedan fuera de los trimestres seleccionados.")
 
+# ---------------- ingresos (facturas emitidas) ----------------
+ing = None
+if f_ing:
+    with st.expander("Ingresos · facturas emitidas leídas y negocio de cada una", expanded=False):
+        partes_i = []
+        for f in f_ing:
+            if f.name.lower().endswith(".pdf"):
+                try:
+                    d0, tipo = leer_ingresos_pdf(f.getvalue(), f.name)
+                    partes_i.append(d0)
+                    st.caption(f"**{f.name}**: {len(d0)} factura{'s' if len(d0) != 1 else ''} leída{'s' if len(d0) != 1 else ''} "
+                               f"({'listado' if tipo == 'listado' else 'PDF de factura'}).")
+                except Exception as e:
+                    st.error(f"{f.name}: {e}")
+                continue
+            try:
+                tb = leer_tabla_generica(f.getvalue(), f.name, KW_I_FECHA + KW_I_CLI + KW_I_BASE + KW_I_TOT + KW_I_IVA + KW_I_CON)
+            except Exception as e:
+                st.error(f"No he podido leer {f.name}: {e}")
+                continue
+            cols = list(tb.columns)
+            st.markdown(f"**{f.name}** · comprueba las columnas")
+            ninguna = "(ninguna)"
+            cc = st.columns(4) + st.columns(4)
+            def sel(i, label, kws, _f=f.name):
+                g_ = adivinar(cols, kws)
+                ops = [ninguna] + cols
+                return cc[i].selectbox(label, ops, index=ops.index(g_) if g_ in ops else 0, key=f"ing_{_f}_{label}")
+            c_fe = sel(0, "Fecha", KW_I_FECHA)
+            c_nu = sel(1, "Nº factura", KW_I_NUM)
+            c_cl = sel(2, "Cliente", KW_I_CLI)
+            c_co = sel(3, "Concepto", KW_I_CON)
+            c_ba = sel(4, "Base imponible", KW_I_BASE)
+            c_iv = sel(5, "Cuota IVA", KW_I_IVA)
+            c_to = sel(6, "Total", KW_I_TOT)
+            c_ne = sel(7, "Negocio (opcional)", KW_I_NEG)
+            iva_def = None
+            if c_ba == ninguna and c_iv == ninguna:
+                iva_def = st.number_input("No hay base ni cuota de IVA: % de IVA para calcular la base desde el total",
+                                          0.0, 21.0, 10.0, 1.0, key=f"ivadef_{f.name}")
+            if c_fe == ninguna or (c_to == ninguna and c_ba == ninguna):
+                st.warning("Necesito al menos la fecha y el total (o la base imponible).")
+                continue
+            d = pd.DataFrame({"fecha": tb[c_fe].map(lambda v: v if hasattr(v, "year") else _fecha_txt(v))})
+            d["num"] = tb[c_nu].astype(str) if c_nu != ninguna else ""
+            d["cliente"] = tb[c_cl].astype(str) if c_cl != ninguna else ""
+            d["concepto"] = tb[c_co].astype(str) if c_co != ninguna else ""
+            d["total"] = tb[c_to].map(num_es) if c_to != ninguna else float("nan")
+            d["base"] = tb[c_ba].map(num_es) if c_ba != ninguna else float("nan")
+            d["cuota"] = tb[c_iv].map(num_es) if c_iv != ninguna else float("nan")
+            if iva_def is not None:
+                d["base"] = (d["total"] / (1 + iva_def / 100)).round(2)
+            d["base"] = d["base"].fillna(d["total"] - d["cuota"])
+            d["cuota"] = d["cuota"].fillna(d["total"] - d["base"])
+            d["total"] = d["total"].fillna(d["base"] + d["cuota"].fillna(0))
+            d["neg_fichero"] = tb[c_ne].astype(str) if c_ne != ninguna else ""
+            d["texto"] = d["cliente"] + " " + d["concepto"]
+            d["archivo"] = f.name
+            d = d[pd.to_datetime(d["fecha"], errors="coerce").notna() & d["total"].notna()
+                  & ~d["cliente"].map(norm).str.startswith(("total", "suma"))]
+            partes_i.append(d)
+
+        if partes_i:
+            d = pd.concat(partes_i, ignore_index=True)
+            d["fecha"] = pd.to_datetime(d["fecha"], errors="coerce")
+            for c in ("num", "cliente", "concepto", "texto", "archivo"):
+                d[c] = d.get(c, "").fillna("").astype(str)
+            d["neg_fichero"] = d.get("neg_fichero", pd.Series("", index=d.index)).fillna("").astype(str)
+            # quitar duplicados (misma factura subida dos veces)
+            d["_k"] = d["num"].map(norm) + "|" + d["total"].round(2).astype(str)
+            antes = len(d)
+            d = d.drop_duplicates("_k").drop(columns="_k")
+            if antes > len(d):
+                st.caption(f"He quitado {antes - len(d)} factura(s) repetida(s).")
+
+            def neg_auto(r):
+                nf = norm(r["neg_fichero"])
+                if "top" in nf or "redes" in nf or nf in ("tr", "trv"):
+                    return NEG_TR
+                if "sos" in nf or "madera" in nf or nf in ("sm",):
+                    return NEG_SOS
+                return negocio_ingreso(r["texto"] + " " + r["num"])
+            d["negocio"] = d.apply(neg_auto, axis=1)
+            sin = d["negocio"].isna().sum()
+            defecto_i = NEG_TR
+            if sin:
+                defecto_i = st.radio(f"{sin} factura(s) sin negocio claro (no traen columna Negocio ni palabras como «red» o «madera»). "
+                                     "Asignarlas a:", [NEG_TR, NEG_SOS], horizontal=True, key="ing_def")
+            d["negocio"] = d["negocio"].fillna(defecto_i)
+            clave = "ing_" + "|".join(sorted(f.name for f in f_ing)) + str(defecto_i)
+            if st.session_state.get("ing_clave") != clave:
+                st.session_state["ing_clave"] = clave
+                st.session_state["ing_tab"] = pd.DataFrame({
+                    "Fecha": d["fecha"].dt.date, "Nº factura": d["num"], "Cliente": d["cliente"], "Concepto": d["concepto"],
+                    "Base": d["base"].round(2), "IVA": d["cuota"].round(2), "Total": d["total"].round(2),
+                    "Negocio": d["negocio"], "Archivo": d["archivo"]})
+            st.markdown("**Revisa las facturas leídas.** Puedes corregir el negocio o cualquier importe.")
+            ed = st.data_editor(st.session_state["ing_tab"], hide_index=True, width="stretch", num_rows="dynamic",
+                                column_config={"Negocio": st.column_config.SelectboxColumn(options=[NEG_SOS, NEG_TR], required=True),
+                                               "Fecha": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                               "Base": st.column_config.NumberColumn(format="%.2f €"),
+                                               "IVA": st.column_config.NumberColumn(format="%.2f €"),
+                                               "Total": st.column_config.NumberColumn(format="%.2f €")},
+                                key="ing_editor")
+            ing = pd.DataFrame({"fecha": pd.to_datetime(ed["Fecha"], errors="coerce"), "num": ed["Nº factura"],
+                                "cliente": ed["Cliente"], "concepto": ed["Concepto"],
+                                "base": pd.to_numeric(ed["Base"], errors="coerce").fillna(0),
+                                "cuota": pd.to_numeric(ed["IVA"], errors="coerce").fillna(0),
+                                "total": pd.to_numeric(ed["Total"], errors="coerce").fillna(0), "negocio": ed["Negocio"]})
+            ing = ing[ing["fecha"].notna()]
+            ing["mes"] = ing["fecha"].dt.to_period("M").dt.to_timestamp()
+            ing["trimestre"] = ing["fecha"].dt.quarter.astype(str) + "T " + ing["fecha"].dt.year.astype(str)
+            fuera_i = (~ing["trimestre"].isin(sel_trim)).sum()
+            ing = ing[ing["trimestre"].isin(sel_trim)]
+            if fuera_i:
+                st.caption(f"{fuera_i} factura(s) emitida(s) quedan fuera de los trimestres seleccionados.")
+            st.caption("Los PDF se leen de forma automática y aproximada: comprueba fecha, número y base imponible.")
+
 # --------------------------------------------------------------------------------------
 # KPIs
 # --------------------------------------------------------------------------------------
@@ -511,6 +838,14 @@ if nom is not None and not nom.empty:
     k2[2].metric("Personal Top Redes", eur(nom["imp_tr"].sum()))
     k2[3].metric("Gasto total con personal", eur(tot + cp))
     k2[4].metric("Trabajadores", f"{nom['trabajador'].nunique()}")
+
+if ing is not None and not ing.empty:
+    k3 = st.columns(5)
+    k3[0].metric("Ingresos (sin IVA)", eur(ing["base"].sum()), help="Base imponible de las facturas emitidas subidas")
+    k3[1].metric("Ingresos SOS Madera", eur(ing.loc[ing["negocio"] == NEG_SOS, "base"].sum()))
+    k3[2].metric("Ingresos Top Redes", eur(ing.loc[ing["negocio"] == NEG_TR, "base"].sum()))
+    k3[3].metric("Facturas emitidas", f"{len(ing)}")
+    k3[4].metric("Importe medio (sin IVA)", eur(ing["base"].mean()))
 
 # ---- Explicaciones automáticas
 def explicaciones():
@@ -547,6 +882,12 @@ def explicaciones():
         fm = g[g["mes"].isin(ms)]["total"].sum()
         out.append(f"Nóminas subidas de {', '.join(mes_txt(pd.Timestamp(m)) for m in ms)}: coste de personal {eur(cp)}. "
                    f"En esos meses el personal es el {pct(cp / (fm + cp))} del gasto (facturas {eur(fm)} + nóminas).")
+    if ing is not None and not ing.empty:
+        mi = sorted(ing["mes"].unique())
+        gb_ = g[g["mes"].isin(mi)]["base"].sum() + (nom[nom["mes"].isin(mi)]["coste"].sum() if nom is not None and not nom.empty else 0)
+        out.append(f"Ingresos sin IVA de las facturas emitidas ({', '.join(mes_txt(pd.Timestamp(m)) for m in mi)}): "
+                   f"**{eur(ing['base'].sum())}**. En esos meses, resultado aproximado (ingresos − gastos sin IVA − personal): "
+                   f"**{eur(ing['base'].sum() - gb_)}**. Detalle en la pestaña «Rentabilidad».")
     if n_rev:
         out.append(f"**{n_rev} documentos tienen observaciones** pendientes de revisar (pestaña «A revisar»).")
     return out
@@ -559,7 +900,7 @@ with st.container(border=True):
 # --------------------------------------------------------------------------------------
 # Pestañas
 # --------------------------------------------------------------------------------------
-tabs = st.tabs(["Evolución", "Por categoría", "Proveedores", "Personal", "A revisar", "Detalle"])
+tabs = st.tabs(["Evolución", "Rentabilidad", "Por categoría", "Proveedores", "Personal", "A revisar", "Detalle"])
 
 # ---- Evolución mensual
 with tabs[0]:
@@ -603,8 +944,151 @@ with tabs[0]:
         st.plotly_chart(fig, width="stretch")
         st.caption("«Compartido» son los gastos generales (combustible, comidas, gestoría, alquiler…) que se reparten entre los dos.")
 
-# ---- Por categoría
+# ---- Rentabilidad
 with tabs[1]:
+    C_ING, C_GAS, C_PER = "#00b894", "#6a4ce2", "#ee7fac"
+    if ing is None or ing.empty:
+        st.info("Sube en la barra lateral las **facturas emitidas** (Excel, CSV o PDF) para calcular la rentabilidad: "
+                "ingresos menos gastos y personal, por mes y por negocio. Hay una plantilla CSV por si la necesitas.")
+    else:
+        st.caption("Todo **sin IVA**: ingresos = base imponible de las facturas emitidas; gastos = base imponible de las "
+                   "facturas recibidas (repartida entre negocios); personal = coste de empresa. Es una aproximación de gestión.")
+        meses_nom = set(nom["mes"].unique()) if nom is not None and not nom.empty else set()
+        filas = []
+        for ng, col_g, col_n in [(NEG_SOS, "imp_sos", "imp_sos"), (NEG_TR, "imp_tr", "imp_tr")]:
+            share = (1 - g["pct_tr_ap"]) if ng == NEG_SOS else g["pct_tr_ap"]
+            gb = (g["base"] * share).groupby(g["mes"]).sum()
+            ib = ing[ing["negocio"] == ng].groupby("mes")["base"].sum()
+            pb = nom.groupby("mes")[col_n].sum() if meses_nom else pd.Series(dtype=float)
+            for m in sorted(set(gb.index) | set(ib.index)):
+                filas.append({"negocio": ng, "mes": m, "ingresos": ib.get(m, 0.0), "gastos": gb.get(m, 0.0),
+                              "personal": pb.get(m, 0.0), "con_nominas": m in meses_nom})
+        R_ = pd.DataFrame(filas)
+        R_["resultado"] = R_["ingresos"] - R_["gastos"] - R_["personal"]
+        meses_ing = set(ing["mes"].unique())
+        if not st.toggle("Incluir también los meses sin facturas emitidas subidas", value=False, key="rent_todos"):
+            R_ = R_[R_["mes"].isin(meses_ing)]
+            st.caption("Solo se comparan los meses con facturas emitidas subidas: "
+                       + ", ".join(mes_txt(pd.Timestamp(m)) for m in sorted(meses_ing)) + ".")
+
+        tot_n = R_.groupby("negocio")[["ingresos", "gastos", "personal", "resultado"]].sum().reindex([NEG_SOS, NEG_TR]).fillna(0)
+        kk = st.columns(4)
+        I_, G_, P_, Rs = tot_n.sum()
+        kk[0].metric("Ingresos (sin IVA)", eur(I_))
+        kk[1].metric("Gastos (sin IVA)", eur(G_))
+        kk[2].metric("Personal", eur(P_))
+        kk[3].metric("Resultado aproximado", eur(Rs), help="Ingresos − gastos − personal, en los meses seleccionados")
+        sin_nom = sorted({m for m in R_["mes"] if m not in meses_nom})
+        if sin_nom:
+            st.warning("Faltan las nóminas de " + ", ".join(mes_txt(pd.Timestamp(m)) for m in sin_nom)
+                       + ": en esos meses el personal cuenta 0 € y el resultado sale mejor de lo real.")
+
+        c1, c2 = st.columns(2)
+        for col, ng in [(c1, NEG_SOS), (c2, NEG_TR)]:
+            with col:
+                st.markdown(f"**{ng}**")
+                r = R_[R_["negocio"] == ng].sort_values("mes")
+                x = [mes_txt(pd.Timestamp(m)) for m in r["mes"]]
+                fig = go.Figure()
+                fig.add_bar(x=x, y=r["ingresos"], name="Ingresos", marker_color=C_ING, offsetgroup="i",
+                            hovertemplate="%{x}<br>Ingresos: %{y:,.2f} €<extra></extra>")
+                fig.add_bar(x=x, y=r["gastos"], name="Gastos", marker_color=C_GAS, offsetgroup="c",
+                            hovertemplate="%{x}<br>Gastos: %{y:,.2f} €<extra></extra>")
+                fig.add_bar(x=x, y=r["personal"], name="Personal", marker_color=C_PER, offsetgroup="c", base=r["gastos"],
+                            hovertemplate="%{x}<br>Personal: %{y:,.2f} €<extra></extra>")
+                fig.update_traces(marker_line_color="white", marker_line_width=1.5, marker_cornerradius=4)
+                st.plotly_chart(layout(fig, 320), width="stretch", key=f"rent_{ng}")
+                t = tot_n.loc[ng]
+                mg = t["resultado"] / t["ingresos"] if t["ingresos"] else float("nan")
+                st.markdown(f"Ingresos {eur(t['ingresos'])} · costes {eur(t['gastos'] + t['personal'])} · "
+                            f"**resultado {eur(t['resultado'])}** ({pct(mg) if not pd.isna(mg) else '–'} de margen)")
+
+        st.markdown("**Detalle mensual**")
+        vt = R_.sort_values(["negocio", "mes"]).copy()
+        vt["margen"] = vt["resultado"] / vt["ingresos"].where(vt["ingresos"] != 0)
+        st.dataframe(pd.DataFrame({"Negocio": vt["negocio"], "Mes": vt["mes"].map(lambda m: mes_txt(pd.Timestamp(m))),
+                                   "Ingresos": vt["ingresos"].map(lambda v: eur(v, 2)), "Gastos": vt["gastos"].map(lambda v: eur(v, 2)),
+                                   "Personal": vt["personal"].map(lambda v: eur(v, 2)) + vt["con_nominas"].map(lambda b: "" if b else " (sin nóminas)"),
+                                   "Resultado": vt["resultado"].map(lambda v: eur(v, 2)), "Margen": vt["margen"].map(pct)}),
+                     hide_index=True, width="stretch")
+
+        # ---- Punto de equilibrio
+        st.markdown("---")
+        st.markdown("### ¿Cuánto hay que facturar para cubrir costes?")
+        meses_ok = sorted(set(R_["mes"]) & meses_nom) if meses_nom else sorted(set(R_["mes"]))
+        st.caption("Coste medio mensual de cada negocio (gastos + personal) en "
+                   + (", ".join(mes_txt(pd.Timestamp(m)) for m in meses_ok) if meses_ok else "–")
+                   + ("" if meses_nom else " — sin nóminas subidas, solo gastos")
+                   + ". Los gastos de un mes concreto pueden incluir compras grandes puntuales.")
+        cc = st.columns(2)
+        for col, ng in zip(cc, [NEG_SOS, NEG_TR]):
+            r = R_[(R_["negocio"] == ng) & R_["mes"].isin(meses_ok)]
+            coste_m = (r["gastos"] + r["personal"]).mean() if len(r) else float("nan")
+            ii = ing[ing["negocio"] == ng]["base"]
+            ticket_def = float(ii.mean()) if len(ii) else (364.0 if ng == NEG_TR else 2000.0)
+            with col:
+                st.markdown(f"**{ng}**")
+                ticket = st.number_input("Importe medio por trabajo (sin IVA)", 0.0, 1_000_000.0, round(ticket_def, 2), 10.0,
+                                         key=f"ticket_{ng}", help="Por defecto, la media de las facturas emitidas subidas")
+                if pd.isna(coste_m) or not ticket:
+                    st.write("–")
+                else:
+                    st.metric("Coste medio mensual", eur(coste_m))
+                    st.markdown(f"Para cubrir costes hay que facturar unos **{eur(coste_m)} al mes sin IVA**, "
+                                f"es decir, **{coste_m / ticket:.0f} trabajos al mes** de {eur(ticket)}.")
+                    fm = ing[(ing["negocio"] == ng) & ing["mes"].isin(meses_ok)].groupby("mes")["base"].sum().mean()
+                    if not pd.isna(fm):
+                        st.caption(f"Facturación media actual en esos meses: {eur(fm)} al mes "
+                                   f"({pct(fm / coste_m) if coste_m else '–'} de lo necesario).")
+
+        # ---- Simulador de viabilidad de un trabajo
+        st.markdown("---")
+        st.markdown("### Simulador: ¿es viable este trabajo?")
+        st.caption("Calcula el margen de un trabajo o proyecto antes de aceptarlo. Todo sin IVA.")
+        s1, s2, s3 = st.columns(3)
+        ng_s = s1.selectbox("Negocio", [NEG_TR, NEG_SOS], key="sim_neg")
+        precio = s1.number_input("Precio al cliente (sin IVA)", 0.0, 1_000_000.0, 364.0 if ng_s == NEG_TR else 3000.0, 10.0, key="sim_precio")
+        material = s1.number_input("Material", 0.0, 1_000_000.0, 60.0 if ng_s == NEG_TR else 800.0, 10.0, key="sim_mat")
+        # coste/hora por defecto a partir de las nóminas (≈ 160 h al mes por persona)
+        ch_def = 20.0
+        if meses_nom:
+            col_n = "imp_tr" if ng_s == NEG_TR else "imp_sos"
+            pm_ = nom.groupby("mes")[col_n].sum().mean()
+            per_ = nom[nom[col_n] > 0].groupby("mes")["trabajador"].nunique().mean()
+            if per_ and pm_:
+                ch_def = round(pm_ / (per_ * 160), 2)
+        horas = s2.number_input("Horas de trabajo (personas × horas)", 0.0, 10_000.0, 6.0 if ng_s == NEG_TR else 40.0, 0.5, key="sim_h")
+        coste_h = s2.number_input("Coste por hora de personal", 0.0, 500.0, ch_def, 0.5, key="sim_ch",
+                                  help="Por defecto: coste de personal medio del negocio ÷ (trabajadores × 160 h)")
+        km = s2.number_input("Kilómetros (ida y vuelta)", 0.0, 10_000.0, 40.0, 5.0, key="sim_km")
+        eur_km = s3.number_input("Coste por km (combustible + desgaste)", 0.0, 5.0, 0.25, 0.01, key="sim_ekm")
+        otros = s3.number_input("Otros (dietas, alojamiento, parking, peajes…)", 0.0, 100_000.0, 0.0, 5.0, key="sim_otros")
+        gen = s3.number_input("% de gastos generales a cubrir (local, gestoría, publicidad…)", 0.0, 100.0, 10.0, 1.0, key="sim_gen",
+                              help="Porcentaje del precio que reservas para los costes fijos de la empresa") / 100
+        coste_dir = material + horas * coste_h + km * eur_km + otros
+        coste_tot = coste_dir + precio * gen
+        margen = precio - coste_tot
+        mpct = margen / precio if precio else float("nan")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Coste directo", eur(coste_dir, 2))
+        m2.metric("Coste total (con generales)", eur(coste_tot, 2))
+        m3.metric("Margen", eur(margen, 2), pct(mpct) if not pd.isna(mpct) else None,
+                  delta_color="normal" if margen >= 0 else "inverse")
+        if pd.isna(mpct):
+            pass
+        elif mpct >= 0.30:
+            st.success(f"✅ Viable: margen del {pct(mpct)}, dentro o por encima del objetivo del 30–40 %.")
+        elif mpct >= 0.15:
+            st.warning(f"⚠️ Ajustado: margen del {pct(mpct)}. Revisa el precio o los costes.")
+        else:
+            st.error(f"❌ Poco rentable: margen del {pct(mpct)}.")
+        if precio and margen < precio * 0.30:
+            precio_min = coste_dir / (1 - gen - 0.30) if (1 - gen - 0.30) > 0 else float("nan")
+            if not pd.isna(precio_min):
+                st.caption(f"Para llegar a un 30 % de margen, el precio debería ser de unos {eur(precio_min, 2)} sin IVA.")
+
+# ---- Por categoría
+with tabs[2]:
     pc = g.groupby("categoria")[["imp_sos", "imp_tr", "total"]].sum().sort_values("total")
     fig = go.Figure()
     fig.add_bar(y=pc.index, x=pc["imp_sos"], name=NEG_SOS, orientation="h", marker_color=C_SOS,
@@ -625,7 +1109,7 @@ with tabs[1]:
                + pct(top3.sum() / tot) + " del gasto.")
 
 # ---- Proveedores
-with tabs[2]:
+with tabs[3]:
     n_top = st.slider("Número de proveedores", 5, 25, 12)
     g["prov_corto"] = g["proveedor"].str.replace(r"\s*\(.*\)", "", regex=True).str.strip()
     pp = g.groupby("prov_corto").agg(total=("total", "sum"), docs=("total", "size"),
@@ -646,7 +1130,7 @@ with tabs[2]:
                f"({pct(pp['total'].sum() / tot)} del total).")
 
 # ---- Personal
-with tabs[3]:
+with tabs[4]:
     if nom is None or nom.empty:
         st.info("Sube en la barra lateral el **fichero de coste de empresa** que envía la gestoría "
                 "(Excel, CSV o PDF con una tabla) para ver aquí el coste de nóminas y Seguridad Social. "
@@ -684,7 +1168,7 @@ with tabs[3]:
                      hide_index=True, width="stretch")
 
 # ---- A revisar
-with tabs[4]:
+with tabs[5]:
     rev = g[g["obs"].str.len() > 0].sort_values("fecha")
     st.caption(f"{len(rev)} documentos con observaciones (facturas a pedir, duplicados posibles, IVA a revisar…).")
     st.dataframe(pd.DataFrame({"Fecha": rev["fecha"].dt.strftime("%d/%m/%Y"), "Proveedor": rev["proveedor"],
@@ -693,7 +1177,7 @@ with tabs[4]:
                  hide_index=True, width="stretch", height=520)
 
 # ---- Detalle
-with tabs[5]:
+with tabs[6]:
     c1, c2, c3 = st.columns(3)
     f_neg = c1.multiselect("Negocio", [NEG_SOS, NEG_TR, NEG_COMP], default=[NEG_SOS, NEG_TR, NEG_COMP])
     f_cat = c2.multiselect("Categoría", sorted(g["categoria"].unique()))
