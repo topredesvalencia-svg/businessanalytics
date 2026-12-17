@@ -337,6 +337,10 @@ def negocio_ingreso(texto):
 
 
 def _fecha_txt(s):
+    t = str(s).strip()
+    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}", t):  # formato ISO 2026-12-07 (año-mes-día): no invertir día y mes
+        f = pd.to_datetime(t[:19], errors="coerce", dayfirst=False)
+        return f if not pd.isna(f) else pd.NaT
     f = pd.to_datetime(s, errors="coerce", dayfirst=True)
     return f if not pd.isna(f) else pd.NaT
 
@@ -445,17 +449,51 @@ def leer_ingresos_pdf(data: bytes, nombre: str):
     return pd.DataFrame(fs), "factura"
 
 
-KW_I_FECHA = ["fecha factura", "fecha emision", "fecha"]
-KW_I_NUM = ["n factura", "numero factura", "num factura", "factura", "numero", "n "]
+KW_I_FECHA = ["fecha factura", "fecha emision", "fecha finalizado", "fecha cobro", "fecha"]
+KW_I_NUM = ["n factura", "numero factura", "num factura", "factura", "n presupuesto", "presupuesto", "numero"]
 KW_I_CLI = ["cliente", "razon social", "nombre", "destinatario"]
 KW_I_CON = ["concepto", "descripcion", "detalle", "trabajo", "servicio"]
 KW_I_BASE = ["base imponible", "base", "importe sin iva", "neto", "subtotal"]
-KW_I_IVA = ["cuota iva", "importe iva", "cuota", "iva"]
-KW_I_TOT = ["total factura", "total", "importe total", "importe"]
-KW_I_NEG = ["negocio", "empresa", "linea", "serie", "division"]
+KW_I_IVA = ["cuota iva", "importe iva", "cuota", "iva e", "iva"]
+KW_I_TOT = ["total factura", "total con iva", "total", "importe total", "importe"]
+KW_I_NEG = ["negocio", "linea", "empresa", "serie", "division", "tecnico"]
 
 
-def leer_tabla_generica(data: bytes, nombre: str, claves):
+def hojas_excel(data: bytes, nombre: str):
+    if nombre.lower().endswith(".csv"):
+        return []
+    return pd.ExcelFile(io.BytesIO(data)).sheet_names
+
+
+def _mejor_cabecera(raw, claves):
+    """Fila de cabecera = la que más palabras clave tiene; devuelve (puntuación, fila)."""
+    mejor, fila = 0, 0
+    for i in range(min(len(raw), 30)):
+        txt = " | ".join(norm(x) for x in raw.iloc[i].tolist())
+        p = sum(1 for k in claves if k in txt)
+        if p > mejor:
+            mejor, fila = p, i
+    # bonus si debajo hay muchas filas con fecha (es la hoja de detalle, no un resumen)
+    debajo = raw.iloc[fila + 1:fila + 200]
+    n_fechas = 0
+    for c in debajo.columns:
+        f = pd.to_datetime(debajo[c], errors="coerce", dayfirst=True)
+        n_fechas = max(n_fechas, int(f.notna().sum()))
+    return mejor + min(n_fechas, 50) / 5, fila
+
+
+def hoja_recomendada(data: bytes, nombre: str, claves):
+    hs = hojas_excel(data, nombre)
+    if len(hs) <= 1:
+        return hs[0] if hs else None
+    punt = {}
+    for h in hs:
+        raw = pd.read_excel(io.BytesIO(data), sheet_name=h, header=None)
+        punt[h] = _mejor_cabecera(raw, claves)[0] if len(raw) else -1
+    return max(punt, key=punt.get)
+
+
+def leer_tabla_generica(data: bytes, nombre: str, claves, hoja=None):
     """Lee Excel/CSV con cabecera en cualquier fila (la que más palabras clave tenga)."""
     n = nombre.lower()
     if n.endswith(".csv"):
@@ -463,13 +501,8 @@ def leer_tabla_generica(data: bytes, nombre: str, claves):
         sep = ";" if t.count(";") > t.count(",") else ","
         raw = pd.read_csv(io.StringIO(t), sep=sep, header=None, dtype=str)
     else:
-        raw = pd.read_excel(io.BytesIO(data), header=None)
-    mejor, fila = 0, 0
-    for i in range(min(len(raw), 30)):
-        txt = " | ".join(norm(x) for x in raw.iloc[i].tolist())
-        p = sum(1 for k in claves if k in txt)
-        if p > mejor:
-            mejor, fila = p, i
+        raw = pd.read_excel(io.BytesIO(data), sheet_name=hoja if hoja is not None else 0, header=None)
+    _, fila = _mejor_cabecera(raw, claves)
     cab = [str(x).strip() if str(x).strip() not in ("", "nan", "None") else f"Columna {j + 1}"
            for j, x in enumerate(raw.iloc[fila].tolist())]
     vistos = {}
@@ -482,6 +515,31 @@ def leer_tabla_generica(data: bytes, nombre: str, claves):
     df = raw.iloc[fila + 1:].copy()
     df.columns = cab
     return df.dropna(how="all").reset_index(drop=True)
+
+
+def adivinar_datos(df, kws, tipo):
+    """Como adivinar(), pero exige que la columna tenga datos del tipo esperado (fecha / número)."""
+    cols = list(df.columns)
+    for k in kws:
+        for c in cols:
+            nc = norm(c)
+            if k not in nc:
+                continue
+            if tipo == "num" and ("%" in str(c) or "?" in str(c) or "incluid" in nc):
+                continue
+            v = df[c].dropna()
+            v = v[v.astype(str).str.strip() != ""]
+            if len(v) == 0:
+                continue
+            if tipo == "fecha":
+                ok = v.map(lambda x: x if hasattr(x, "year") else _fecha_txt(x)).notna().mean()
+            elif tipo == "num":
+                ok = v.map(num_es).notna().mean()
+            else:
+                ok = 1
+            if ok >= 0.5:
+                return c
+    return None
 
 
 def adivinar(cols, kws):
@@ -699,42 +757,53 @@ if f_nom:
 ing = None
 if f_ing:
     with st.expander("Ingresos · facturas emitidas leídas y negocio de cada una", expanded=False):
-        partes_i = []
+        partes_i, stats_i = [], []
         for f in f_ing:
             if f.name.lower().endswith(".pdf"):
                 try:
                     d0, tipo = leer_ingresos_pdf(f.getvalue(), f.name)
                     partes_i.append(d0)
+                    stats_i.append({"Fichero": f.name, "Filas con datos": len(d0), "Sin fecha (subtotales, notas…)": 0, "Sin importe": 0, "Filas de totales": 0})
                     st.caption(f"**{f.name}**: {len(d0)} factura{'s' if len(d0) != 1 else ''} leída{'s' if len(d0) != 1 else ''} "
                                f"({'listado' if tipo == 'listado' else 'PDF de factura'}).")
                 except Exception as e:
                     st.error(f"{f.name}: {e}")
                 continue
+            claves_i = KW_I_FECHA + KW_I_CLI + KW_I_BASE + KW_I_TOT + KW_I_IVA + KW_I_CON + KW_I_NUM
+            st.markdown(f"**{f.name}** · comprueba la hoja y las columnas")
             try:
-                tb = leer_tabla_generica(f.getvalue(), f.name, KW_I_FECHA + KW_I_CLI + KW_I_BASE + KW_I_TOT + KW_I_IVA + KW_I_CON)
+                hs = hojas_excel(f.getvalue(), f.name)
+                hoja = None
+                if len(hs) > 1:
+                    rec = hoja_recomendada(f.getvalue(), f.name, claves_i)
+                    hoja = st.selectbox("Hoja del Excel con el detalle de facturas", hs, index=hs.index(rec), key=f"hoja_{f.name}")
+                tb = leer_tabla_generica(f.getvalue(), f.name, claves_i, hoja)
             except Exception as e:
                 st.error(f"No he podido leer {f.name}: {e}")
                 continue
             cols = list(tb.columns)
-            st.markdown(f"**{f.name}** · comprueba las columnas")
             ninguna = "(ninguna)"
             cc = st.columns(4) + st.columns(4)
-            def sel(i, label, kws, _f=f.name):
-                g_ = adivinar(cols, kws)
+            def sel(i, label, kws, tipo=None, _f=f.name, _h=hoja):
+                g_ = adivinar_datos(tb, kws, tipo) if tipo else adivinar(cols, kws)
                 ops = [ninguna] + cols
-                return cc[i].selectbox(label, ops, index=ops.index(g_) if g_ in ops else 0, key=f"ing_{_f}_{label}")
-            c_fe = sel(0, "Fecha", KW_I_FECHA)
+                return cc[i].selectbox(label, ops, index=ops.index(g_) if g_ in ops else 0, key=f"ing_{_f}_{_h}_{label}")
+            c_fe = sel(0, "Fecha", KW_I_FECHA, "fecha")
             c_nu = sel(1, "Nº factura", KW_I_NUM)
             c_cl = sel(2, "Cliente", KW_I_CLI)
             c_co = sel(3, "Concepto", KW_I_CON)
-            c_ba = sel(4, "Base imponible", KW_I_BASE)
-            c_iv = sel(5, "Cuota IVA", KW_I_IVA)
-            c_to = sel(6, "Total", KW_I_TOT)
+            c_ba = sel(4, "Base imponible", KW_I_BASE, "num")
+            c_iv = sel(5, "Cuota IVA", KW_I_IVA, "num")
+            c_to = sel(6, "Total", KW_I_TOT, "num")
             c_ne = sel(7, "Negocio (opcional)", KW_I_NEG)
             iva_def = None
+            con_iva = True
             if c_ba == ninguna and c_iv == ninguna:
-                iva_def = st.number_input("No hay base ni cuota de IVA: % de IVA para calcular la base desde el total",
-                                          0.0, 21.0, 10.0, 1.0, key=f"ivadef_{f.name}")
+                st.info(f"**{f.name}** solo trae un importe, sin base ni IVA por separado. Indica cómo es ese importe:")
+                r1, r2 = st.columns([2, 1])
+                con_iva = r1.radio("El importe es…", ["Sin IVA (es la base imponible)", "Con IVA incluido"], horizontal=True,
+                                   key=f"coniva_{f.name}") == "Con IVA incluido"
+                iva_def = r2.number_input("% de IVA", 0.0, 21.0, 10.0, 1.0, key=f"ivadef_{f.name}")
             if c_fe == ninguna or (c_to == ninguna and c_ba == ninguna):
                 st.warning("Necesito al menos la fecha y el total (o la base imponible).")
                 continue
@@ -746,15 +815,25 @@ if f_ing:
             d["base"] = tb[c_ba].map(num_es) if c_ba != ninguna else float("nan")
             d["cuota"] = tb[c_iv].map(num_es) if c_iv != ninguna else float("nan")
             if iva_def is not None:
-                d["base"] = (d["total"] / (1 + iva_def / 100)).round(2)
+                if con_iva:
+                    d["base"] = (d["total"] / (1 + iva_def / 100)).round(2)
+                else:
+                    d["base"] = d["total"]
+                    d["total"] = (d["base"] * (1 + iva_def / 100)).round(2)
+                d["cuota"] = d["total"] - d["base"]
             d["base"] = d["base"].fillna(d["total"] - d["cuota"])
             d["cuota"] = d["cuota"].fillna(d["total"] - d["base"])
             d["total"] = d["total"].fillna(d["base"] + d["cuota"].fillna(0))
             d["neg_fichero"] = tb[c_ne].astype(str) if c_ne != ninguna else ""
             d["texto"] = d["cliente"] + " " + d["concepto"]
             d["archivo"] = f.name
-            d = d[pd.to_datetime(d["fecha"], errors="coerce").notna() & d["total"].notna()
-                  & ~d["cliente"].map(norm).str.startswith(("total", "suma"))]
+            n_fich = len(d)
+            es_total = d["cliente"].map(norm).str.startswith(("total", "suma")) | d["num"].map(norm).str.startswith(("total", "suma"))
+            sin_fecha = pd.to_datetime(d["fecha"], errors="coerce").isna() & ~es_total
+            sin_imp = d["total"].isna() & ~es_total & ~sin_fecha
+            d = d[~es_total & ~sin_fecha & ~sin_imp]
+            stats_i.append({"Fichero": f.name, "Filas con datos": n_fich, "Sin fecha (subtotales, notas…)": int(sin_fecha.sum()),
+                            "Sin importe": int(sin_imp.sum()), "Filas de totales": int(es_total.sum())})
             partes_i.append(d)
 
         if partes_i:
@@ -764,15 +843,30 @@ if f_ing:
                 d[c] = d.get(c, "").fillna("").astype(str)
             d["neg_fichero"] = d.get("neg_fichero", pd.Series("", index=d.index)).fillna("").astype(str)
             # quitar duplicados (misma factura subida dos veces)
-            d["_k"] = d["num"].map(norm) + "|" + d["total"].round(2).astype(str)
-            antes = len(d)
-            d = d.drop_duplicates("_k").drop(columns="_k")
-            if antes > len(d):
-                st.caption(f"He quitado {antes - len(d)} factura(s) repetida(s).")
+            # quitar solo la misma factura subida en ficheros distintos: mismo nº (no vacío), fecha y total
+            nn = d["num"].map(norm)
+            valido = ~nn.isin(["", "nan", "none"])
+            d["_k"] = nn + "|" + d["fecha"].dt.strftime("%Y%m%d").fillna("") + "|" + d["total"].round(2).astype(str)
+            primero = d.groupby("_k")["archivo"].transform("first")
+            dup = valido & d.duplicated("_k", keep="first") & (d["archivo"] != primero)
+            # misma operación registrada en dos ficheros con numeraciones distintas (p. ej. factura y agenda)
+            cli1 = d["cliente"].map(lambda x: (norm(x).split() or [""])[0])
+            d["_k2"] = d["fecha"].dt.strftime("%Y%m%d").fillna("") + "|" + d["total"].round(2).astype(str) + "|" + cli1
+            primero2 = d.groupby("_k2")["archivo"].transform("first")
+            dup2 = (cli1 != "") & d.duplicated("_k2", keep="first") & (d["archivo"] != primero2) & ~dup
+            if dup2.any():
+                st.caption("Posibles repetidas entre ficheros (misma fecha, importe y cliente), contadas una sola vez: "
+                           + "; ".join(f"{r.cliente} {r.fecha:%d/%m/%Y} {eur(r.total, 2)} ({r.archivo})" for r in d[dup2].itertuples()))
+            dup = dup | dup2
+            d = d.drop(columns="_k2")
+            dups_por_fichero = d[dup].groupby("archivo").size()
+            d = d[~dup].drop(columns="_k")
+            for st_ in stats_i:
+                st_["Repetidas en otro fichero"] = int(dups_por_fichero.get(st_["Fichero"], 0))
 
             def neg_auto(r):
                 nf = norm(r["neg_fichero"])
-                if "top" in nf or "redes" in nf or nf in ("tr", "trv"):
+                if "top" in nf or "redes" in nf or nf.startswith("tr") or nf in ("ray", "raj"):
                     return NEG_TR
                 if "sos" in nf or "madera" in nf or nf in ("sm",):
                     return NEG_SOS
@@ -803,14 +897,34 @@ if f_ing:
                                 "cliente": ed["Cliente"], "concepto": ed["Concepto"],
                                 "base": pd.to_numeric(ed["Base"], errors="coerce").fillna(0),
                                 "cuota": pd.to_numeric(ed["IVA"], errors="coerce").fillna(0),
-                                "total": pd.to_numeric(ed["Total"], errors="coerce").fillna(0), "negocio": ed["Negocio"]})
+                                "total": pd.to_numeric(ed["Total"], errors="coerce").fillna(0), "negocio": ed["Negocio"],
+                                "archivo": ed["Archivo"].fillna("añadida a mano")})
             ing = ing[ing["fecha"].notna()]
             ing["mes"] = ing["fecha"].dt.to_period("M").dt.to_timestamp()
             ing["trimestre"] = ing["fecha"].dt.quarter.astype(str) + "T " + ing["fecha"].dt.year.astype(str)
-            fuera_i = (~ing["trimestre"].isin(sel_trim)).sum()
-            ing = ing[ing["trimestre"].isin(sel_trim)]
-            if fuera_i:
-                st.caption(f"{fuera_i} factura(s) emitida(s) quedan fuera de los trimestres seleccionados.")
+            fuera_mask = ~ing["trimestre"].isin(sel_trim)
+            fuera_por = ing[fuera_mask].groupby("archivo").size()
+            ing_todo = ing.copy()
+            ing = ing[~fuera_mask]
+            suma_por = ing.groupby("archivo")["base"].sum()
+            tot_por = ing.groupby("archivo")["total"].sum()
+            cnt_por = ing.groupby("archivo").size()
+            st.markdown("**Control por fichero** (para comprobar que no se pierde nada)")
+            tabla_c = pd.DataFrame(stats_i)
+            for c in ("Repetidas en otro fichero",):
+                if c not in tabla_c:
+                    tabla_c[c] = 0
+            tabla_c["Fuera de los trimestres elegidos"] = tabla_c["Fichero"].map(lambda f_: int(fuera_por.get(f_, 0)))
+            tabla_c["Facturas contadas"] = tabla_c["Fichero"].map(lambda f_: int(cnt_por.get(f_, 0)))
+            tabla_c["Base contada (sin IVA)"] = tabla_c["Fichero"].map(lambda f_: eur(suma_por.get(f_, 0.0), 2))
+            tabla_c["Total contado (con IVA)"] = tabla_c["Fichero"].map(lambda f_: eur(tot_por.get(f_, 0.0), 2))
+            st.dataframe(tabla_c, hide_index=True, width="stretch")
+            perdidas = int(tabla_c[["Sin importe", "Fuera de los trimestres elegidos"]].sum().sum())
+            if perdidas:
+                st.warning(f"{perdidas} fila(s) con fecha no se cuentan (sin importe o fuera de los trimestres "
+                           "elegidos). Revisa las columnas elegidas o los trimestres de la barra lateral.")
+            st.caption("Las filas sin fecha suelen ser subtotales o notas al final del Excel y no se cuentan. "
+                       "Si alguna es una factura real, revisa la columna de fecha elegida.")
             st.caption("Los PDF se leen de forma automática y aproximada: comprueba fecha, número y base imponible.")
 
 # --------------------------------------------------------------------------------------
