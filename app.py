@@ -1,6 +1,9 @@
 """
 Dashboard de gastos — SOSMADERA, S.L. (SOS Madera + Top Redes Valencia)
 
+Herramienta de gestión interna: aproximación de costes y gastos para ver dónde se gasta el dinero
+y cómo se reparte entre los dos negocios. NO es un registro contable.
+
 Sube el Excel de gastos ("Gastos 3T y 4T 2026.xlsx" o posteriores, con la hoja "Gastos")
 y, si quieres, el fichero de coste de empresa de nóminas y Seguridad Social de la gestoría.
 """
@@ -282,9 +285,12 @@ def leer_resumen_nomina(data: bytes):
 
 
 def pct_tr_defecto(nombre):
-    """Reparto indicado por la empresa: Juan Brox, Dulce y Ray 95 % Top Redes; el resto 100 % SOS Madera."""
+    """Reparto indicado por la empresa: Juan Brox, Dulce, Ray y Christian Villamizar 95 % Top Redes;
+    el resto (Raúl López, Jose Ferreros, Yunelfri, Edwin Villamizar…) 100 % SOS Madera."""
     palabras = set(norm(nombre).split())
-    if palabras & {"brox", "dulce", "ray", "raj"}:
+    if "edwin" in palabras:
+        return 0
+    if palabras & {"brox", "dulce", "ray", "raj", "christ", "christian", "cristian"}:
         return 95
     return 0
 
@@ -301,7 +307,56 @@ def adivinar(cols, kws):
 # Interfaz
 # --------------------------------------------------------------------------------------
 st.title("Dashboard de gastos")
-st.caption("SOSMADERA, S.L. · reparto entre **SOS Madera** y **Top Redes Valencia**")
+st.caption("SOSMADERA, S.L. · reparto entre **SOS Madera** y **Top Redes Valencia** · "
+           "herramienta de gestión interna, **no es un registro contable**")
+
+EXPLICACION = """
+#### Para qué sirve
+
+Esta app da una **visión aproximada de dónde se está gastando el dinero** en la empresa
+y de cuánto corresponde a cada negocio: **SOS Madera** (estructuras de madera) y
+**Top Redes Valencia** (redes de seguridad).
+
+Está pensada para **tomar decisiones de gestión**: ver qué meses y categorías concentran
+el gasto, qué proveedores pesan más, cuánto cuesta el personal y cómo se reparte todo
+entre los dos negocios.
+
+#### Lo que NO es
+
+- **No es la contabilidad oficial** ni sustituye a la gestoría. Los importes salen de
+  fotos y PDF de tickets y facturas, y puede haber errores de lectura, duplicados o
+  facturas que falten.
+- **El reparto entre negocios es una estimación.** Se basa en criterios internos (el tipo
+  de material, los viajes a Madrid, el 20 % del local de Bétera…) y en un % para los
+  gastos compartidos que se puede mover.
+- No sirve para el IVA ni para los impuestos: para eso, los libros de la gestoría.
+
+#### Cómo funciona
+
+1. **Sube el Excel de gastos** (hoja «Gastos»). Cada gasto trae su negocio: *SOS Madera*,
+   *Top Redes Valencia* o *Compartido*, y el % que va a Top Redes.
+2. **Opcional: sube el coste de empresa de las nóminas** (el «Resumen de Nómina» en PDF
+   de la gestoría, uno o varios meses). Cada trabajador se asigna a un negocio:
+   - Juan Brox, Dulce, Ray y Christian: 95 % Top Redes y 5 % SOS Madera.
+   - Raúl, Jose, Yunelfri y Edwin: 100 % SOS Madera.
+3. **Elige los trimestres** y el **% de los gastos compartidos** que va a Top Redes en la
+   barra lateral. Todos los gráficos y cifras se recalculan al momento.
+4. Revisa las pestañas: evolución mensual, categorías, proveedores, personal, documentos
+   con observaciones y el detalle con filtros y descarga.
+
+Los importes de las facturas llevan **IVA incluido** (menos la retención de IRPF en el alquiler).
+El personal es **coste de empresa**: salario bruto + Seguridad Social a cargo de la empresa.
+
+#### Próximas mejoras
+
+- **Ingresos:** subir los trabajos realizados y facturados (instalaciones de Top Redes y
+  obras de SOS Madera), con su importe y su fecha.
+- **Rentabilidad:** cruzar ingresos con gastos y personal para sacar el margen por mes,
+  por negocio y por trabajo.
+- **Viabilidad de proyectos:** estimar si un proyecto o una zona nueva sale rentable
+  (material, desplazamientos, horas de personal y precio) antes de aceptarlo.
+"""
+
 
 with st.sidebar:
     st.header("1 · Ficheros")
@@ -320,7 +375,11 @@ with st.sidebar:
 if not f_gastos:
     st.info("Sube el **Excel de gastos** en la barra lateral para ver el dashboard. "
             "Es el fichero con la hoja «Gastos» (columnas Fecha, Proveedor, Categoría, Total, Negocio, % Top Redes…).")
+    st.markdown(EXPLICACION)
     st.stop()
+
+with st.expander("ℹ️ Qué es esta app y cómo funciona", expanded=False):
+    st.markdown(EXPLICACION)
 
 try:
     gastos, pct_defecto, hoja = leer_gastos(f_gastos.getvalue())
@@ -415,8 +474,8 @@ if f_nom:
                                   column_config={"Trabajador": st.column_config.TextColumn(disabled=True),
                                                  "% Top Redes": st.column_config.NumberColumn(min_value=0, max_value=100, step=5, format="%d %%")},
                                   key="editor_asig")
-            st.caption("Por defecto: Juan Brox, Dulce y Ray (Raj Kumar) 95 % Top Redes y 5 % SOS Madera; "
-                       "Raúl López, Jose Ferreros y Yunelfri 100 % SOS Madera.")
+            st.caption("Por defecto: Juan Brox, Dulce, Ray (Raj Kumar) y Christian Villamizar 95 % Top Redes y 5 % SOS Madera; "
+                       "Raúl López, Jose Ferreros, Yunelfri y Edwin Villamizar 100 % SOS Madera.")
             d = d.merge(asig.rename(columns={"Trabajador": "trabajador", "% Top Redes": "p"}), on="trabajador", how="left")
             d["p"] = d["p"].fillna(0) / 100
             d["imp_tr"] = d["coste"] * d["p"]
