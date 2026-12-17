@@ -226,6 +226,69 @@ def leer_nominas_bruto(data: bytes, nombre: str):
     return df.reset_index(drop=True)
 
 
+def a_mes(v):
+    """Convierte '10/2026', 'octubre 2026', '2026-10', fechas… al primer día del mes."""
+    if isinstance(v, (pd.Timestamp,)) or hasattr(v, "year"):
+        return pd.Timestamp(v).to_period("M").to_timestamp()
+    t = norm(v)
+    mm = next((k + 1 for k, n_ in enumerate(MESES) if n_ in t), None)
+    yy = re.search(r"(20\d\d)", t)
+    if mm and yy:
+        return pd.Timestamp(int(yy.group(1)), mm, 1)
+    m2 = re.search(r"\b(\d{1,2})\D+(20\d\d)\b", t) or re.search(r"\b(20\d\d)\D+(\d{1,2})\b", t)
+    if m2:
+        a, b = m2.groups()
+        mo, ye = (int(a), int(b)) if len(b) == 4 else (int(b), int(a))
+        if 1 <= mo <= 12:
+            return pd.Timestamp(ye, mo, 1)
+    f = pd.to_datetime(str(v), errors="coerce", dayfirst=True)
+    return f.to_period("M").to_timestamp() if not pd.isna(f) else pd.NaT
+
+
+_NUM = r"-?\d{1,3}(?:\.\d{3})*,\d{2}"
+
+
+@st.cache_data(show_spinner=False)
+def leer_resumen_nomina(data: bytes):
+    """Lee el PDF «Resumen de Nómina» de la gestoría (columnas TRABAJADOR, BRUTO, LIQUIDO, COSTE EMP, TOTAL TC1…).
+    Las tres primeras cifras de cada trabajador son siempre bruto, líquido y coste empresa;
+    la Seguridad Social a cargo de la empresa = coste empresa − bruto. Devuelve None si no es ese formato."""
+    import pdfplumber
+    filas, mes = [], None
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            for page in pdf.pages:
+                txt = page.extract_text() or ""
+                if mes is None:
+                    m = re.search(r"DEL\s+(\d{2})/(\d{2})/(\d{4})\s+AL", txt, re.I)
+                    if m:
+                        mes = pd.Timestamp(int(m.group(3)), int(m.group(2)), 1)
+                if "COSTE EMP" not in txt.upper():
+                    continue
+                for ln in txt.splitlines():
+                    m = re.match(rf"^\s*(\d{{4,8}})\s+(.+?)\s+({_NUM})\s+({_NUM})\s+({_NUM})\b", ln)
+                    if m:
+                        f = lambda s: float(s.replace(".", "").replace(",", "."))
+                        filas.append({"trabajador": m.group(2).strip(), "bruto": f(m.group(3)),
+                                      "liquido": f(m.group(4)), "coste": f(m.group(5))})
+    except Exception:
+        return None
+    if not filas or mes is None:
+        return None
+    d = pd.DataFrame(filas)
+    d["ss"] = d["coste"] - d["bruto"]
+    d["mes"] = mes
+    return d[["trabajador", "mes", "bruto", "ss", "coste"]]
+
+
+def pct_tr_defecto(nombre):
+    """Reparto indicado por la empresa: Juan Brox, Dulce y Ray 95 % Top Redes; el resto 100 % SOS Madera."""
+    palabras = set(norm(nombre).split())
+    if palabras & {"brox", "dulce", "ray", "raj"}:
+        return 95
+    return 0
+
+
 def adivinar(cols, kws):
     for k in kws:
         for c in cols:
@@ -243,10 +306,10 @@ st.caption("SOSMADERA, S.L. · reparto entre **SOS Madera** y **Top Redes Valenc
 with st.sidebar:
     st.header("1 · Ficheros")
     f_gastos = st.file_uploader("Excel de gastos (hoja «Gastos»)", type=["xlsx"], key="gastos")
-    f_nom = st.file_uploader("Coste de empresa de nóminas y S. Social (opcional)",
-                             type=["xlsx", "xls", "csv", "pdf"], key="nominas",
-                             help="El informe que envía la gestoría con el coste de cada trabajador: "
-                                  "salario bruto, Seguridad Social a cargo de la empresa y coste total.")
+    f_nom = st.file_uploader("Coste de empresa de nóminas y S. Social (opcional, uno o varios meses)",
+                             type=["xlsx", "xls", "csv", "pdf"], key="nominas", accept_multiple_files=True,
+                             help="El «Resumen de Nómina» en PDF que envía la gestoría (se lee solo), o un Excel/CSV con "
+                                  "trabajador, mes, salario bruto, SS empresa y coste total. Puedes subir varios meses a la vez.")
     plantilla = pd.DataFrame({
         "Periodo": ["2026-10", "2026-10"], "Trabajador": ["Nombre Apellido", "Nombre Apellido 2"],
         "Salario bruto": [1500.00, 1400.00], "SS empresa": [480.00, 450.00], "Coste empresa": [1980.00, 1850.00]})
@@ -284,21 +347,31 @@ g = aplicar_reparto(gastos[gastos["trimestre"].isin(sel_trim)], pct_comp)
 # ---------------- nóminas ----------------
 nom = None
 if f_nom:
-    with st.expander("Nóminas · revisa las columnas reconocidas y a qué negocio va cada trabajador", expanded=False):
-        try:
-            nb = leer_nominas_bruto(f_nom.getvalue(), f_nom.name)
-        except Exception as e:
-            st.error(f"No he podido leer el fichero de nóminas: {e}")
-            nb = None
-        if nb is not None:
+    partes, desconocidos = [], []
+    for f in f_nom:
+        d0 = leer_resumen_nomina(f.getvalue()) if f.name.lower().endswith(".pdf") else None
+        if d0 is not None and not d0.empty:
+            partes.append(d0)
+        else:
+            desconocidos.append(f)
+    with st.expander("Nóminas · ficheros leídos y a qué negocio va cada trabajador", expanded=False):
+        if partes:
+            meses_leidos = sorted(pd.concat(partes)["mes"].unique())
+            st.success(f"Leído el «Resumen de Nómina» de la gestoría: {', '.join(mes_txt(pd.Timestamp(m)) for m in meses_leidos)}.")
+        for f in desconocidos:
+            st.markdown(f"**{f.name}** · formato no reconocido: indica las columnas")
+            try:
+                nb = leer_nominas_bruto(f.getvalue(), f.name)
+            except Exception as e:
+                st.error(f"No he podido leer {f.name}: {e}")
+                continue
             cols = list(nb.columns)
-            st.caption("He intentado reconocer las columnas automáticamente. Corrígelas si alguna no es la buena.")
             c1, c2, c3, c4, c5 = st.columns(5)
             ninguna = "(ninguna)"
-            def sel(col, label, kws):
+            def sel(col, label, kws, _f=f.name):
                 g_ = adivinar(cols, kws)
                 ops = [ninguna] + cols
-                return col.selectbox(label, ops, index=ops.index(g_) if g_ in ops else 0, key="map_" + label)
+                return col.selectbox(label, ops, index=ops.index(g_) if g_ in ops else 0, key=f"map_{_f}_{label}")
             c_nom = sel(c1, "Trabajador", KW_NOMBRE)
             c_per = sel(c2, "Periodo / mes", KW_PERIODO)
             c_bru = sel(c3, "Salario bruto", KW_BRUTO)
@@ -307,69 +380,52 @@ if f_nom:
             mes_unico = None
             if c_per == ninguna:
                 mes_unico = st.date_input("El fichero no trae periodo: ¿de qué mes es?", value=g["mes"].max().date(),
-                                          format="DD/MM/YYYY")
+                                          format="DD/MM/YYYY", key=f"mes_{f.name}")
             if c_nom == ninguna or (c_cos == ninguna and (c_bru == ninguna or c_ss == ninguna)):
-                st.warning("Necesito al menos la columna del trabajador y el coste empresa "
-                           "(o bien salario bruto + SS empresa).")
+                st.warning("Necesito al menos la columna del trabajador y el coste empresa (o bruto + SS empresa).")
+                continue
+            d = pd.DataFrame({"trabajador": nb[c_nom].astype(str).str.strip()})
+            d["bruto"] = _a_num(nb[c_bru]) if c_bru != ninguna else float("nan")
+            d["ss"] = _a_num(nb[c_ss]) if c_ss != ninguna else float("nan")
+            d["coste"] = _a_num(nb[c_cos]) if c_cos != ninguna else d["bruto"] + d["ss"]
+            d["coste"] = d["coste"].fillna(d["bruto"].fillna(0) + d["ss"].fillna(0))
+            if c_ss == ninguna and c_bru != ninguna:
+                d["ss"] = d["coste"] - d["bruto"]
+            if c_per != ninguna:
+                d["mes"] = nb[c_per].map(a_mes)
             else:
-                d = pd.DataFrame({"trabajador": nb[c_nom].astype(str).str.strip()})
-                d["bruto"] = _a_num(nb[c_bru]) if c_bru != ninguna else float("nan")
-                d["ss"] = _a_num(nb[c_ss]) if c_ss != ninguna else float("nan")
-                d["coste"] = _a_num(nb[c_cos]) if c_cos != ninguna else d["bruto"] + d["ss"]
-                d["coste"] = d["coste"].fillna(d["bruto"].fillna(0) + d["ss"].fillna(0))
-                if c_per != ninguna:
-                    p = nb[c_per].astype(str).str.strip()
-                    f = pd.to_datetime(p, errors="coerce", dayfirst=True)
-                    # textos tipo "octubre 2026" / "10/2026" / "2026-10"
-                    for i, v in p[f.isna()].items():
-                        t = norm(v)
-                        mm = next((k + 1 for k, n_ in enumerate(MESES) if n_ in t), None)
-                        yy = re.search(r"(20\d\d)", t)
-                        if mm is None:
-                            m2 = re.search(r"\b(\d{1,2})\D+(20\d\d)\b", t) or re.search(r"\b(20\d\d)\D+(\d{1,2})\b", t)
-                            if m2:
-                                a, b = m2.groups()
-                                mm, yy_ = (int(a), int(b)) if len(b) == 4 else (int(b), int(a))
-                                f[i] = pd.Timestamp(yy_, mm, 1)
-                                continue
-                        if mm and yy:
-                            f[i] = pd.Timestamp(int(yy.group(1)), mm, 1)
-                    d["mes"] = f.dt.to_period("M").dt.to_timestamp()
-                else:
-                    d["mes"] = pd.Timestamp(mes_unico).to_period("M").to_timestamp()
-                tot_kw = ("total", "suma", "totales")
-                d = d[d["trabajador"].ne("") & ~d["trabajador"].str.lower().isin(["nan", "none"])
-                      & ~d["trabajador"].map(norm).str.startswith(tot_kw) & d["coste"].notna() & d["mes"].notna()]
-                if d.empty:
-                    st.warning("No he encontrado filas de trabajadores con importe y mes. Revisa las columnas elegidas.")
-                else:
-                    # asignación por trabajador (por defecto: criterio de los informes de rentabilidad)
-                    def defecto(nm):
-                        t = norm(nm)
-                        if any(k in t for k in ("brox", "ray", "raj", "dulce")):
-                            return 100
-                        return 0
-                    trab = sorted(d["trabajador"].unique())
-                    if "asig" not in st.session_state or set(st.session_state["asig"]["Trabajador"]) != set(trab):
-                        st.session_state["asig"] = pd.DataFrame({"Trabajador": trab,
-                                                                 "% Top Redes": [defecto(t) for t in trab]})
-                    st.markdown("**¿A qué negocio va el coste de cada trabajador?** "
-                                "100 = todo Top Redes, 0 = todo SOS Madera, o un reparto intermedio.")
-                    asig = st.data_editor(st.session_state["asig"], hide_index=True, width="stretch",
-                                          column_config={"Trabajador": st.column_config.TextColumn(disabled=True),
-                                                         "% Top Redes": st.column_config.NumberColumn(min_value=0, max_value=100, step=5, format="%d %%")},
-                                          key="editor_asig")
-                    st.caption("Por defecto, Juan Brox, Ray y Dulce van a Top Redes y el resto a SOS Madera, "
-                               "como en los informes de rentabilidad. Cámbialo aquí si hace falta.")
-                    d = d.merge(asig.rename(columns={"Trabajador": "trabajador", "% Top Redes": "p"}), on="trabajador")
-                    d["p"] = d["p"].fillna(0) / 100
-                    d["imp_tr"] = d["coste"] * d["p"]
-                    d["imp_sos"] = d["coste"] - d["imp_tr"]
-                    d["trimestre"] = d["mes"].dt.quarter.astype(str) + "T " + d["mes"].dt.year.astype(str)
-                    fuera = d[~d["trimestre"].isin(sel_trim)]
-                    nom = d[d["trimestre"].isin(sel_trim)]
-                    if len(fuera):
-                        st.caption(f"{len(fuera)} filas de nóminas quedan fuera de los trimestres seleccionados.")
+                d["mes"] = pd.Timestamp(mes_unico).to_period("M").to_timestamp()
+            d = d[d["trabajador"].ne("") & ~d["trabajador"].str.lower().isin(["nan", "none"])
+                  & ~d["trabajador"].map(norm).str.startswith(("total", "suma", "totales"))
+                  & d["coste"].notna() & d["mes"].notna()]
+            partes.append(d[["trabajador", "mes", "bruto", "ss", "coste"]])
+
+        if not partes:
+            st.warning("No he encontrado filas de trabajadores con importe y mes.")
+        else:
+            d = pd.concat(partes, ignore_index=True)
+            d["mes"] = pd.to_datetime(d["mes"])
+            trab = sorted(d["trabajador"].unique())
+            if "asig" not in st.session_state or set(st.session_state["asig"]["Trabajador"]) != set(trab):
+                st.session_state["asig"] = pd.DataFrame({"Trabajador": trab,
+                                                         "% Top Redes": [pct_tr_defecto(t) for t in trab]})
+            st.markdown("**¿A qué negocio va el coste de cada trabajador?** "
+                        "100 = todo Top Redes, 0 = todo SOS Madera.")
+            asig = st.data_editor(st.session_state["asig"], hide_index=True, width="stretch",
+                                  column_config={"Trabajador": st.column_config.TextColumn(disabled=True),
+                                                 "% Top Redes": st.column_config.NumberColumn(min_value=0, max_value=100, step=5, format="%d %%")},
+                                  key="editor_asig")
+            st.caption("Por defecto: Juan Brox, Dulce y Ray (Raj Kumar) 95 % Top Redes y 5 % SOS Madera; "
+                       "Raúl López, Jose Ferreros y Yunelfri 100 % SOS Madera.")
+            d = d.merge(asig.rename(columns={"Trabajador": "trabajador", "% Top Redes": "p"}), on="trabajador", how="left")
+            d["p"] = d["p"].fillna(0) / 100
+            d["imp_tr"] = d["coste"] * d["p"]
+            d["imp_sos"] = d["coste"] - d["imp_tr"]
+            d["trimestre"] = d["mes"].dt.quarter.astype(str) + "T " + d["mes"].dt.year.astype(str)
+            fuera = d[~d["trimestre"].isin(sel_trim)]
+            nom = d[d["trimestre"].isin(sel_trim)]
+            if len(fuera):
+                st.caption(f"{len(fuera)} filas de nóminas quedan fuera de los trimestres seleccionados.")
 
 # --------------------------------------------------------------------------------------
 # KPIs
@@ -391,7 +447,7 @@ k[4].metric("Documentos", f"{len(g)}", help=f"{n_rev} con observaciones (pestañ
 if nom is not None and not nom.empty:
     cp = nom["coste"].sum()
     k2 = st.columns(5)
-    k2[0].metric("Coste de personal", eur(cp), help="Coste empresa de las nóminas (bruto + Seguridad Social empresa)")
+    k2[0].metric("Coste de personal", eur(cp), help="Coste empresa de las nóminas (bruto + Seguridad Social empresa). Solo de los meses cuyas nóminas has subido: " + ", ".join(mes_txt(m) for m in sorted(nom['mes'].unique())))
     k2[1].metric("Personal SOS Madera", eur(nom["imp_sos"].sum()))
     k2[2].metric("Personal Top Redes", eur(nom["imp_tr"].sum()))
     k2[3].metric("Gasto total con personal", eur(tot + cp))
@@ -428,7 +484,10 @@ def explicaciones():
             f"{r.proveedor.split('(')[0].strip()} ({eur(r.total)})" for r in grandes.itertuples()) + ".")
     if nom is not None and not nom.empty and tot:
         cp = nom["coste"].sum()
-        out.append(f"El personal supone {eur(cp)}: el {pct(cp / (tot + cp))} del gasto total con nóminas.")
+        ms = sorted(nom["mes"].unique())
+        fm = g[g["mes"].isin(ms)]["total"].sum()
+        out.append(f"Nóminas subidas de {', '.join(mes_txt(pd.Timestamp(m)) for m in ms)}: coste de personal {eur(cp)}. "
+                   f"En esos meses el personal es el {pct(cp / (fm + cp))} del gasto (facturas {eur(fm)} + nóminas).")
     if n_rev:
         out.append(f"**{n_rev} documentos tienen observaciones** pendientes de revisar (pestaña «A revisar»).")
     return out
